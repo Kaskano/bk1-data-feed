@@ -1,0 +1,106 @@
+import yfinance as yf
+import pandas as pd, numpy as np, json, os, datetime, requests
+from github import Github
+
+TICKERS = ["SPY", "QQQ", "XSP"]
+MAX_CALLS, MAX_PUTS = 3, 3
+EXPIRY_INDEX = 0   # 0 = front expiry
+DAYS_BACK = 20
+FVG_LOOKBACK = 100
+
+def max_pain(df):
+    calls = df[df['contractSymbol'].str.endswith('C')]
+    puts  = df[df['contractSymbol'].str.endswith('P')]
+    strikes = sorted(df['strike'].unique())
+    def pain(K):
+        c_loss = (calls.assign(loss=(calls['strike']-K).clip(lower=0))
+                  .eval('loss*openInterest').sum())
+        p_loss = (puts.assign(loss=(K-puts['strike']).clip(lower=0))
+                  .eval('loss*openInterest').sum())
+        return c_loss + p_loss
+    losses = {K: pain(K) for K in strikes}
+    return min(losses, key=losses.get)
+
+def fetch_options(tkr):
+    t = yf.Ticker(tkr)
+    exp = t.options[EXPIRY_INDEX]
+    oc = t.option_chain(exp)
+    df_calls = oc.calls.assign(side='call')
+    df_puts  = oc.puts.assign(side='put')
+    df = pd.concat([df_calls, df_puts], ignore_index=True)
+    return df, exp
+
+def top_walls(df, side='call', n=3):
+    sub = df[df['side']==side].nlargest(n, 'openInterest')
+    return [float(x) for x in sub['strike']]
+
+def detect_eqh_eql(df, tol=0.02):
+    highs, lows = [], []
+    for i in range(2, len(df)):
+        if abs(df['High'][i] - df['High'][i-1]) < tol:
+            highs.append(float(df['High'][i]))
+        if abs(df['Low'][i] - df['Low'][i-1]) < tol:
+            lows.append(float(df['Low'][i]))
+    return sorted(list(set(highs))), sorted(list(set(lows)))
+
+def detect_fvg(df):
+    fg = []
+    for i in range(2, len(df)):
+        if df['Low'][i] > df['High'][i-2]:
+            fg.append([float(df['High'][i-2]), float(df['Low'][i])])
+        elif df['High'][i] < df['Low'][i-2]:
+            fg.append([float(df['High'][i]), float(df['Low'][i-2])])
+    return fg
+
+def swing_levels(df, n=5):
+    sup, res = [], []
+    for i in range(n, len(df)-n):
+        low_slice  = df['Low'][i-n:i+n]
+        high_slice = df['High'][i-n:i+n]
+        if df['Low'][i] == low_slice.min():
+            sup.append(float(df['Low'][i]))
+        if df['High'][i] == high_slice.max():
+            res.append(float(df['High'][i]))
+    return sorted(list(set(sup))), sorted(list(set(res)))
+
+def process_ticker(tkr):
+    data = {}
+    try:
+        df_opt, exp = fetch_options(tkr)
+        data['maxPain'] = float(max_pain(df_opt))
+        data['callWalls'] = top_walls(df_opt, 'call', MAX_CALLS)
+        data['putWalls']  = top_walls(df_opt, 'put',  MAX_PUTS)
+        hist = yf.download(tkr, period=f"{DAYS_BACK}d", interval="1h", progress=False)
+        hist.reset_index(inplace=True)
+        eqh, eql = detect_eqh_eql(hist)
+        fvg = detect_fvg(hist)
+        sup, res = swing_levels(hist)
+        data.update({"eqh": eqh, "eql": eql, "fvg": fvg,
+                     "supports": sup, "resistances": res})
+    except Exception as e:
+        data['error'] = str(e)
+    return data
+
+def push_to_github(json_path):
+    gh = Github(os.getenv("GITHUB_TOKEN"))
+    repo = gh.get_user().get_repo("bk1-data-feed")
+    with open(json_path, "r") as f:
+        contents = f.read()
+    try:
+        file = repo.get_contents("bk1_data.json")
+        repo.update_file(file.path, "update feed", contents, file.sha)
+    except:
+        repo.create_file("bk1_data.json", "create feed", contents)
+    print("✅ Uploaded bk1_data.json to GitHub Pages")
+
+def main():
+    all_data = {"timestamp": datetime.datetime.now().isoformat(), "tickers": {}}
+    for tkr in TICKERS:
+        print("Processing", tkr)
+        all_data["tickers"][tkr] = process_ticker(tkr)
+    with open("bk1_data.json", "w") as f:
+        json.dump(all_data, f, indent=2)
+    push_to_github("bk1_data.json")
+
+if __name__ == "__main__":
+    main()
